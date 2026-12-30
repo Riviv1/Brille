@@ -1,0 +1,121 @@
+name: CyanBridge Testversion
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Platz schaffen
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: CyanBridge 2.7.0 laden
+        run: |
+          git init -q cb
+          cd cb
+          git remote add origin https://github.com/FerSaiyan/Alternative-HeyCyan-App-and-SDK.git
+          GIT_LFS_SKIP_SMUDGE=1 git fetch -q --depth 1 origin db48b87669c5096dac1984f367d0d538a67e225e
+          GIT_LFS_SKIP_SMUDGE=1 git checkout -q FETCH_HEAD
+          git submodule update --init --depth 1
+
+      - name: Aenderungen eintragen
+        working-directory: cb/android/CyanBridge
+        run: |
+          cat > /tmp/change.py <<'PY'
+          from pathlib import Path
+
+          APP = Path("app/src/main/java/com/fersaiyan/cyanbridge")
+          SHARED = Path("shared/src/commonMain/kotlin/com/fersaiyan/cyanbridge/shared")
+
+          def change(path, old, new):
+              text = path.read_text(encoding="utf-8")
+              if text.count(old) != 1:
+                  raise SystemExit(f"{path}: Stelle {text.count(old)}x gefunden: {old[:60]!r}")
+              path.write_text(text.replace(old, new), encoding="utf-8")
+
+          manager = APP / "devices/tunebuds/TuneBudsManager.kt"
+          change(manager,
+              "    val device: TuneBudsSessionState = TuneBudsSessionState(),\n) {",
+              "    val device: TuneBudsSessionState = TuneBudsSessionState(),\n"
+              "    /** Test build: the last signals the glasses sent on their own. */\n"
+              "    val signals: List<String> = emptyList(),\n) {")
+          change(manager,
+              "        // Read the latest value, not the emitted one,",
+              "        // Test build: show every signal the glasses send on their own (buttons, wake word).\n"
+              "        scope.launch {\n"
+              "            session.frames.collect { frame ->\n"
+              "                val streamed = frame.command == TuneBudsProtocol.CMD_AI_PICTURE ||\n"
+              "                    frame.command == TuneBudsProtocol.CMD_AI_RECORD_DATA ||\n"
+              "                    frame.command == TuneBudsProtocol.CMD_FOTA_STATE\n"
+              "                if (frame.type == com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsFrameType.RESPONSE || streamed) return@collect\n"
+              "                val data = frame.payload.take(12).joinToString(\" \") { byte -> \"%02X\".format(byte.toInt() and 0xFF) }\n"
+              "                val signal = \"%02X [%s] %s\".format(frame.command, data, frame.type.name.take(3))\n"
+              "                Log.i(TAG, \"Glasses signal $signal\")\n"
+              "                val time = java.text.SimpleDateFormat(\"HH:mm:ss\", java.util.Locale.GERMANY).format(java.util.Date())\n"
+              "                _state.update { it.copy(signals = (it.signals + \"$time $signal\").takeLast(12)) }\n"
+              "                android.os.Handler(android.os.Looper.getMainLooper()).post {\n"
+              "                    android.widget.Toast.makeText(appContext, \"Signal: $signal\", android.widget.Toast.LENGTH_SHORT).show()\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "        // Read the latest value, not the emitted one,")
+
+          change(APP / "ui/main/DeviceConnectionCoordinator.kt",
+              "            counts?.let { \"Media: ${it.images} photos / ${it.videos} videos / ${it.audio} audio\" },\n",
+              "            counts?.let { \"Media: ${it.images} photos / ${it.videos} videos / ${it.audio} audio\" },\n"
+              "            tuneBuds.signals.takeIf { it.isNotEmpty() }?.let { \"\\nSignale:\\n\" + it.joinToString(\"\\n\") },\n")
+
+          # Show "Aktion des Aktivierungsworts" for TuneBuds as well.
+          change(SHARED / "devices/GlassesFamilyProfile.kt",
+              "            // AB Mate FOTA over SPP (TuneBudsFota), from the dashboard's firmware section.\n",
+              "            GlassesCapability.WAKE_WORD,\n"
+              "            // AB Mate FOTA over SPP (TuneBudsFota), from the dashboard's firmware section.\n")
+
+          # Own app id: installs next to the Play Store version.
+          change(Path("app/build.gradle"),
+              "        debug {\n            // Sign debug builds",
+              "        debug {\n            applicationIdSuffix \".knopftest\"\n            versionNameSuffix \"-knopftest\"\n            // Sign debug builds")
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          manifest.write_text(text.replace('android:label="@string/app_name"', 'android:label="CyanBridge Test"'), encoding="utf-8")
+          PY
+          python3 /tmp/change.py
+          git diff --stat
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Signaturschluessel behalten
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: knopftest-debug-key
+
+      - name: Android-Werkzeuge
+        run: |
+          mkdir -p ~/.gradle ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          printf '%s\n' 'org.gradle.jvmargs=-Xmx5g -XX:+UseParallelGC -Dfile.encoding=UTF-8' 'kotlin.daemon.jvmargs=-Xmx5g -XX:+UseParallelGC' 'org.gradle.workers.max=3' > ~/.gradle/gradle.properties
+
+      - name: App bauen
+        working-directory: cb/android/CyanBridge
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace -PtestAbi=arm64-v8a :app:assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CyanBridge-Test
+          path: cb/android/CyanBridge/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
