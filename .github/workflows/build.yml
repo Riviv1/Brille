@@ -82,6 +82,13 @@ jobs:
           change(Path("app/build.gradle"),
               "        debug {\n            // Sign debug builds",
               "        debug {\n            applicationIdSuffix \".knopftest\"\n            versionNameSuffix \"-knopftest\"\n            // Sign debug builds")
+          # Notification access is not needed for the test: the app no longer declares it.
+          change(Path("app/src/main/AndroidManifest.xml"),
+              '        <service android:name=".bridge.notifications.NotificationForwarderService" android:exported="true" android:label="CyanBridge notification forwarding" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">\n'
+              '            <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>\n'
+              '        </service>\n',
+              "")
+
           # Own name: only the text resource, so the manifests of the libraries still match.
           import re
           renamed = 0
@@ -114,6 +121,40 @@ jobs:
           [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           printf '%s\n' 'org.gradle.jvmargs=-Xmx5g -XX:+UseParallelGC -Dfile.encoding=UTF-8' 'kotlin.daemon.jvmargs=-Xmx5g -XX:+UseParallelGC' 'org.gradle.workers.max=3' > ~/.gradle/gradle.properties
+
+      - name: Sensible Rechte aus Bibliotheken entfernen
+        working-directory: cb/android/CyanBridge
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon -PtestAbi=arm64-v8a :app:processDebugMainManifest
+          cat > /tmp/rights.py <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          A = "{http://schemas.android.com/apk/res/android}"
+          SMS = {"android.permission.READ_SMS", "android.permission.RECEIVE_SMS"}
+          BIND = {"android.permission.BIND_NOTIFICATION_LISTENER_SERVICE", "android.permission.BIND_ACCESSIBILITY_SERVICE"}
+
+          merged = [p for p in Path("app/build/intermediates").glob("merged_manifest*/debug/**/AndroidManifest.xml")]
+          if not merged:
+              sys.exit("Zusammengefuehrtes Manifest nicht gefunden")
+          rights, services = set(), set()
+          for path in merged:
+              root = ET.parse(path).getroot()
+              rights |= {e.get(A + "name") for e in root.iter() if e.tag.startswith("uses-permission")} & SMS
+              services |= {e.get(A + "name") for e in root.iter("service") if e.get(A + "permission") in BIND}
+          print("SMS-Rechte:", sorted(rights) or "keine")
+          print("Dienste mit sensiblem Zugriff:", sorted(services) or "keine")
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          text = text.replace("    </application>", "".join(
+              f'        <service android:name="{name}" tools:node="remove" />\n' for name in sorted(services)) + "    </application>")
+          text = text.replace("</manifest>", "".join(
+              f'    <uses-permission android:name="{name}" tools:node="remove" />\n' for name in sorted(rights)) + "</manifest>")
+          manifest.write_text(text, encoding="utf-8")
+          PY
+          python3 /tmp/rights.py
 
       - name: App bauen
         working-directory: cb/android/CyanBridge
