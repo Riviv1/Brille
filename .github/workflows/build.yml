@@ -82,9 +82,17 @@ jobs:
           change(Path("app/build.gradle"),
               "        debug {\n            // Sign debug builds",
               "        debug {\n            applicationIdSuffix \".knopftest\"\n            versionNameSuffix \"-knopftest\"\n            // Sign debug builds")
-          manifest = Path("app/src/main/AndroidManifest.xml")
-          text = manifest.read_text(encoding="utf-8")
-          manifest.write_text(text.replace('android:label="@string/app_name"', 'android:label="CyanBridge Test"'), encoding="utf-8")
+          # Own name: only the text resource, so the manifests of the libraries still match.
+          import re
+          renamed = 0
+          for strings in Path("app/src/main/res").glob("values*/*.xml"):
+              text = strings.read_text(encoding="utf-8")
+              fixed, hits = re.subn(r'(<string name="app_name"[^>]*>)[^<]*(</string>)', r'\g<1>CyanBridge Test\g<2>', text)
+              if hits:
+                  strings.write_text(fixed, encoding="utf-8")
+                  renamed += hits
+          if renamed == 0:
+              raise SystemExit("app_name nicht gefunden")
           PY
           python3 /tmp/change.py
           git diff --stat
