@@ -87,14 +87,63 @@ jobs:
               "                val data = frame.payload.take(20).joinToString(\" \") { byte -> \"%02X\".format(byte.toInt() and 0xFF) }\n"
               "                val signal = \"%02X [%s] %s\".format(frame.command, data, frame.type.name.take(3))\n"
               "                Log.i(TAG, \"Glasses signal $signal\")\n"
-              "                val time = java.text.SimpleDateFormat(\"HH:mm:ss\", java.util.Locale.GERMANY).format(java.util.Date())\n"
-              "                _state.update { it.copy(signals = (it.signals + \"$time $signal\").takeLast(12)) }\n"
-              "                android.os.Handler(android.os.Looper.getMainLooper()).post {\n"
-              "                    android.widget.Toast.makeText(appContext, \"Signal: $signal\", android.widget.Toast.LENGTH_SHORT).show()\n"
-              "                }\n"
+              "                noteStep(signal)\n"
               "            }\n"
               "        }\n"
+              "        // Test build: the question's own steps next to the signals.\n"
+              "        com.fersaiyan.cyanbridge.ai.image.GlassesQuestionTestHooks.events = { event, detail ->\n"
+              "            noteStep(\"App \" + event + \": \" + detail.take(70))\n"
+              "        }\n"
               "        // Read the latest value, not the emitted one,")
+
+          change(manager,
+              "    @Synchronized\n    fun connect(address: String",
+              "    private fun noteStep(text: String) {\n"
+              "        val time = java.text.SimpleDateFormat(\"HH:mm:ss\", java.util.Locale.GERMANY).format(java.util.Date())\n"
+              "        _state.update { it.copy(signals = (it.signals + (time + \" \" + text)).takeLast(20)) }\n"
+              "    }\n\n"
+              "    @Synchronized\n    fun connect(address: String")
+
+          # The glasses play their own sound first; beep and "ask" cue wait for it (as for HeyCyan).
+          change(APP / "ai/questions/GlassesQuestions.kt",
+              '            "tunebuds" -> com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager.getInstance(appContext).closeAiChat()\n',
+              '            "tunebuds" -> {\n'
+              '                audioStop.onGlassesWoke()\n'
+              '                com.fersaiyan.cyanbridge.devices.tunebuds.TuneBudsManager.getInstance(appContext).closeAiChat()\n'
+              '            }\n')
+
+          # Locked phone: the glasses service, started while the app is open, keeps the right to use the microphone.
+          service = APP / "glasses/GlassesConnectionService.kt"
+          change(service,
+              "        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0\n"
+              "        return runCatching { ServiceCompat.startForeground(this, id, notification, type) }\n",
+              "        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0\n"
+              "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !microphoneHeld && ModelResidency.appVisible &&\n"
+              "            ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED\n"
+              "        ) {\n"
+              "            microphoneHeld = runCatching {\n"
+              "                ServiceCompat.startForeground(this, id, notification, type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)\n"
+              "            }.onFailure { Log.w(TAG, \"Microphone type refused\", it) }.isSuccess\n"
+              "        }\n"
+              "        val types = if (microphoneHeld) type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else type\n"
+              "        return runCatching { ServiceCompat.startForeground(this, id, notification, types) }\n")
+          change(service,
+              "    override fun onDestroy() {\n        foreground = false\n",
+              "    override fun onDestroy() {\n        foreground = false\n        microphoneHeld = false\n")
+          change(service,
+              "        /** In the foreground now. */\n",
+              "        /** Runs with the microphone type, so questions can record while the phone is locked. */\n"
+              "        @Volatile private var microphoneHeld = false\n\n"
+              "        /** In the foreground now. */\n")
+          change(service,
+              "            if (foreground || synchronized(startLock) { startPending }) return\n",
+              "            if ((foreground && (microphoneHeld || !ModelResidency.appVisible)) || synchronized(startLock) { startPending }) return\n")
+          change(Path("app/src/main/AndroidManifest.xml"),
+              '".glasses.GlassesConnectionService" android:exported="false" android:foregroundServiceType="connectedDevice"',
+              '".glasses.GlassesConnectionService" android:exported="false" android:foregroundServiceType="connectedDevice|microphone"')
+          change(APP / "ai/questions/QuestionMicrophone.kt",
+              '"Android blocked the microphone while CyanBridge was in the background. Open CyanBridge and ask again."',
+              '"Android hat das Mikrofon gesperrt. \u00d6ffne CyanBridge einmal und frag dann noch einmal."')
 
           change(APP / "ui/main/DeviceConnectionCoordinator.kt",
               "            counts?.let { \"Media: ${it.images} photos / ${it.videos} videos / ${it.audio} audio\" },\n",
