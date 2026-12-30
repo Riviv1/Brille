@@ -46,6 +46,32 @@ jobs:
               "    val device: TuneBudsSessionState = TuneBudsSessionState(),\n"
               "    /** Test build: the last signals the glasses sent on their own. */\n"
               "    val signals: List<String> = emptyList(),\n) {")
+          # Button 2 on the XK One Pro: the glasses report "app CHAT launched" (0xFC [01 .. "CHAT"]) instead of 0xB0.
+          session = SHARED / "devices/tunebuds/TuneBudsSession.kt"
+          change(session,
+              "    private val _wakeEvents = MutableSharedFlow<Int>(extraBufferCapacity = 1)\n",
+              "    private val _wakeEvents = MutableSharedFlow<Int>(extraBufferCapacity = 1)\n"
+              "    private var lastWakeAt: Long? = null\n\n"
+              "    /** One question per press, also when the glasses report it twice (0xFC and 0xB0). */\n"
+              "    private fun emitWake(mode: Int) {\n"
+              "        val now = nowMs()\n"
+              "        val last = lastWakeAt\n"
+              "        if (last != null && now - last < 3_000L) return\n"
+              "        lastWakeAt = now\n"
+              "        _wakeEvents.tryEmit(mode)\n"
+              "    }\n\n"
+              "    /** 0xFC: a glasses app was launched (1) or ended (2); its name follows as four letters. */\n"
+              "    private fun isChatLaunch(payload: ByteArray): Boolean =\n"
+              "        payload.size >= 8 && payload[0].toInt() == 1 &&\n"
+              "            payload.copyOfRange(4, 8).contentEquals(byteArrayOf(0x43, 0x48, 0x41, 0x54))\n")
+          change(session, "                        _wakeEvents.tryEmit(mode)\n", "                        emitWake(mode)\n")
+          change(session,
+              "            TuneBudsProtocol.CMD_AI_CHAT_STATE -> if (notification && micAudioListener == null) {\n",
+              "            0xFC -> if (notification && micAudioListener == null && isChatLaunch(payload)) {\n"
+              "                PlatformLogger.i(TAG, \"TuneBuds launched CHAT: wake event\")\n"
+              "                emitWake(TuneBudsProtocol.AI_CHAT_OPEN_SCO)\n"
+              "            }\n"
+              "            TuneBudsProtocol.CMD_AI_CHAT_STATE -> if (notification && micAudioListener == null) {\n")
           change(manager,
               "        // Read the latest value, not the emitted one,",
               "        // Test build: show every signal the glasses send on their own (buttons, wake word).\n"
@@ -54,8 +80,11 @@ jobs:
               "                val streamed = frame.command == TuneBudsProtocol.CMD_AI_PICTURE ||\n"
               "                    frame.command == TuneBudsProtocol.CMD_AI_RECORD_DATA ||\n"
               "                    frame.command == TuneBudsProtocol.CMD_FOTA_STATE\n"
-              "                if (frame.type == com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsFrameType.RESPONSE || streamed) return@collect\n"
-              "                val data = frame.payload.take(12).joinToString(\" \") { byte -> \"%02X\".format(byte.toInt() and 0xFF) }\n"
+              "                // Repeated on their own: 0x28 [8F ..] and the battery app.\n"
+              "                val idle = (frame.command == 0x28 && frame.payload.firstOrNull() == 0x8F.toByte()) ||\n"
+              "                    (frame.command == 0xFC && frame.payload.size >= 8 && frame.payload.copyOfRange(4, 8).contentEquals(\"BATT\".toByteArray()))\n"
+              "                if (frame.type == com.fersaiyan.cyanbridge.shared.devices.tunebuds.TuneBudsFrameType.RESPONSE || streamed || idle) return@collect\n"
+              "                val data = frame.payload.take(20).joinToString(\" \") { byte -> \"%02X\".format(byte.toInt() and 0xFF) }\n"
               "                val signal = \"%02X [%s] %s\".format(frame.command, data, frame.type.name.take(3))\n"
               "                Log.i(TAG, \"Glasses signal $signal\")\n"
               "                val time = java.text.SimpleDateFormat(\"HH:mm:ss\", java.util.Locale.GERMANY).format(java.util.Date())\n"
